@@ -3,6 +3,7 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -11,6 +12,20 @@ namespace esphome {
 namespace hoymiles_dtu {
 
 static const char *const TAG = "hoymiles_dtu";
+
+// nRF24 payloads are at most 32 bytes: "XX.XX...XX" plus the " (32)" length suffix.
+static constexpr size_t HEX_PRETTY_BUFFER_SIZE = format_hex_pretty_size(32) + 5;
+
+// Stack-buffer replacement for core's heap-allocating format_hex_pretty(data, len), which is no longer
+// reachable via helpers.h. Same output: '.' separator, " (n)" suffix for more than 4 bytes.
+static const char *hex_pretty(char (&buffer)[HEX_PRETTY_BUFFER_SIZE], const uint8_t *data, size_t length) {
+  format_hex_pretty_to(buffer, data, length, '.');
+  if (length > 4) {
+    const size_t used = strlen(buffer);
+    snprintf(buffer + used, sizeof(buffer) - used, " (%u)", static_cast<unsigned>(length));
+  }
+  return buffer;
+}
 
 static constexpr uint8_t NRF_R_REGISTER = 0x00;
 static constexpr uint8_t NRF_W_REGISTER = 0x20;
@@ -171,7 +186,7 @@ void HoymilesDtuInverter::publish_status_() {
   }
   if (last_seen_text_sensor_ != nullptr && last_seen_ms_ != 0) {
     char buffer[24];
-    snprintf(buffer, sizeof(buffer), "%us", last_seen_ms_ / 1000);
+    snprintf(buffer, sizeof(buffer), "%" PRIu32 "s", last_seen_ms_ / 1000);
     last_seen_text_sensor_->publish_state(buffer);
   }
 }
@@ -206,7 +221,7 @@ void HoymilesDtuComponent::setup() {
     mark_failed();
     return;
   }
-  ESP_LOGCONFIG(TAG, "nRF24 radio ready, DTU serial 0x%08X", dtu_serial_);
+  ESP_LOGCONFIG(TAG, "nRF24 radio ready, DTU serial 0x%08" PRIX32, dtu_serial_);
 
   if (scan_on_boot_) {
     // Fire one bounded discovery scan a short delay after boot (let wifi/time and the first poll
@@ -279,7 +294,7 @@ void HoymilesDtuComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "  STATUS=0x%02X CONFIG=0x%02X SETUP_AW=0x%02X RF_SETUP=0x%02X", detected_status_,
                 detected_config_, detected_setup_aw_, detected_rf_setup_);
   LOG_UPDATE_INTERVAL(this);
-  ESP_LOGCONFIG(TAG, "  DTU serial: 0x%08X", dtu_serial_);
+  ESP_LOGCONFIG(TAG, "  DTU serial: 0x%08" PRIX32, dtu_serial_);
   // Scan detection is passive/receive-only. Note: HM dynamic-payload reception is coupled to
   // hardware auto-ACK on the nRF24, so the monitor does ACK what it overhears; this leaks nothing
   // beyond what the (already unauthenticated) protocol exposes, but it is not perfectly stealthy.
@@ -288,15 +303,18 @@ void HoymilesDtuComponent::dump_config() {
   // The active scanner is available on-demand via the scan_inverters action (it transmits discovery
   // requests, so it never runs on a timer). Reported here only as an availability note.
   if (scan_on_boot_) {
-    ESP_LOGCONFIG(TAG, "  Active scan: on-demand via scan_inverters action; one-shot on boot (+%ums, %ums)",
+    ESP_LOGCONFIG(TAG,
+                  "  Active scan: on-demand via scan_inverters action; "
+                  "one-shot on boot (+%" PRIu32 "ms, %" PRIu32 "ms)",
                   scan_on_boot_delay_ms_, scan_on_boot_duration_ms_);
   } else {
     ESP_LOGCONFIG(TAG, "  Active scan: on-demand via scan_inverters action");
   }
   for (auto *inverter : inverters_) {
-    ESP_LOGCONFIG(TAG, "  Inverter serial=%012llX model=%s status=%s last_seen=%us error=%s", inverter->get_serial(),
-                  hm_model_to_string(inverter->get_model()), hm_status_to_string(inverter->get_status()),
-                  inverter->get_last_seen() / 1000, inverter->get_last_error());
+    ESP_LOGCONFIG(TAG, "  Inverter serial=%012llX model=%s status=%s last_seen=%" PRIu32 "s error=%s",
+                  inverter->get_serial(), hm_model_to_string(inverter->get_model()),
+                  hm_status_to_string(inverter->get_status()), inverter->get_last_seen() / 1000,
+                  inverter->get_last_error());
   }
 }
 
@@ -482,9 +500,11 @@ void HoymilesDtuComponent::transmit_request_(uint32_t now) {
   if (tx_attempt_ == 0) {
     uint8_t inverter_address[5];
     hm_radio_id_to_address(active_inverter_->get_radio_id(), inverter_address);
+    char address_hex[HEX_PRETTY_BUFFER_SIZE];
+    char request_hex[HEX_PRETTY_BUFFER_SIZE];
     ESP_LOGD(TAG, "TX request inverter=%012llX ch=%u addr=%s len=%u data=%s", active_inverter_->get_serial(),
-             HM_RF_CHANNELS[tx_channel_index_], format_hex_pretty(inverter_address, sizeof(inverter_address)).c_str(),
-             request_len_, format_hex_pretty(request_, request_len_).c_str());
+             HM_RF_CHANNELS[tx_channel_index_], hex_pretty(address_hex, inverter_address, sizeof(inverter_address)),
+             request_len_, hex_pretty(request_hex, request_, request_len_));
   }
 #endif
 
@@ -620,13 +640,13 @@ void HoymilesDtuComponent::log_exchange_summary_(bool success, const char *error
   if (success) {
     ESP_LOGI(TAG,
              "Exchange %012llX complete: tx_ch=%u tx=%s rx_start=%u packets=%u accepted=%u invalid=%u "
-             "duplicate=%u duration=%ums",
+             "duplicate=%u duration=%" PRIu32 "ms",
              serial, tx_channel, tx_result_, rx_channel, rx_packet_count_, frame_count_, invalid_frame_count_,
              duplicate_frame_count_, duration_ms);
   } else {
     ESP_LOGW(TAG,
              "Exchange %012llX failed: reason=%s tx_ch=%u tx=%s status=0x%02X rx_start=%u packets=%u accepted=%u "
-             "invalid=%u duplicate=%u duration=%ums",
+             "invalid=%u duplicate=%u duration=%" PRIu32 "ms",
              serial, result, tx_channel, tx_result_, tx_status_, rx_channel, rx_packet_count_, frame_count_,
              invalid_frame_count_, duplicate_frame_count_, duration_ms);
   }
@@ -645,14 +665,16 @@ void HoymilesDtuComponent::read_available_packets_() {
     }
     rx_packet_count_++;
 #ifdef ESPHOME_LOG_HAS_DEBUG
-    const std::string packet_hex = format_hex_pretty(packet, len);
-    ESP_LOGD(TAG, "RX payload ch=%u len=%u data=%s", read_register_(NRF_REG_RF_CH), len, packet_hex.c_str());
+    char packet_hex[HEX_PRETTY_BUFFER_SIZE];
+    hex_pretty(packet_hex, packet, len);
+    ESP_LOGD(TAG, "RX payload ch=%u len=%u data=%s", read_register_(NRF_REG_RF_CH), len, packet_hex);
     if (last_rx_payload_text_sensor_ != nullptr) {
       last_rx_payload_text_sensor_->publish_state(packet_hex);
     }
 #else
     if (last_rx_payload_text_sensor_ != nullptr) {
-      last_rx_payload_text_sensor_->publish_state(format_hex_pretty(packet, len));
+      char packet_hex[HEX_PRETTY_BUFFER_SIZE];
+      last_rx_payload_text_sensor_->publish_state(hex_pretty(packet_hex, packet, len));
     }
 #endif
     if (active_inverter_ == nullptr) {
@@ -675,7 +697,10 @@ void HoymilesDtuComponent::read_available_packets_() {
     HmFrame frame;
     if (!hm_parse_frame(packet, len, active_inverter_->get_radio_id(), &frame)) {
       invalid_frame_count_++;
-      ESP_LOGW(TAG, "Ignored invalid HM frame len=%u data=%s", len, format_hex_pretty(packet, len).c_str());
+#ifdef ESPHOME_LOG_HAS_WARN
+      char packet_hex[HEX_PRETTY_BUFFER_SIZE];
+      ESP_LOGW(TAG, "Ignored invalid HM frame len=%u data=%s", len, hex_pretty(packet_hex, packet, len));
+#endif
       continue;
     }
     bool replaced = false;
@@ -850,8 +875,8 @@ void HoymilesDtuComponent::report_scan_(const HmSniffResult &sniff, uint32_t now
   }
   const char *severity = hm_severity_to_string(sniff.severity);
   const uint8_t channel = HM_RF_CHANNELS[monitor_channel_index_];
-  ESP_LOGD(TAG, "Scan packet: %s %s opcode=0x%02X dtu=0x%08X ch=%u targets_us=%d", severity, kind, sniff.opcode,
-           sniff.sender_dtu_serial, channel, sniff.targets_our_inverter);
+  ESP_LOGD(TAG, "Scan packet: %s %s opcode=0x%02X dtu=0x%08" PRIX32 " ch=%u targets_us=%d", severity, kind,
+           sniff.opcode, sniff.sender_dtu_serial, channel, sniff.targets_our_inverter);
   // Publish the numeric severity on every classified packet (un-throttled, de-duplicated) so an
   // escalation to a more serious opcode is surfaced immediately, not hidden behind the text throttle.
   if (scan_severity_sensor_ != nullptr) {
@@ -867,8 +892,8 @@ void HoymilesDtuComponent::report_scan_(const HmSniffResult &sniff, uint32_t now
   }
   scan_last_report_ms_ = now;
   char buffer[96];
-  snprintf(buffer, sizeof(buffer), "%s | %s | DTU 0x%08X | ch %u | #%u", severity, kind, sniff.sender_dtu_serial,
-           channel, scan_count_);
+  snprintf(buffer, sizeof(buffer), "%s | %s | DTU 0x%08" PRIX32 " | ch %u | #%" PRIu32, severity, kind,
+           sniff.sender_dtu_serial, channel, scan_count_);
   if (sniff.severity >= HM_SEVERITY_CRITICAL) {
     ESP_LOGE(TAG, "Radio scan detected: %s", buffer);
   } else {
@@ -897,7 +922,7 @@ void HoymilesDtuComponent::start_scan_(uint32_t now) {
   // address), programmed later by start_listening_.
   write_register_(NRF_REG_TX_ADDR, HM_SEARCH_ID_ADDRESS, sizeof(HM_SEARCH_ID_ADDRESS));
   write_register_(NRF_REG_RX_ADDR_P0, HM_SEARCH_ID_ADDRESS, sizeof(HM_SEARCH_ID_ADDRESS));
-  ESP_LOGI(TAG, "Scan started: duration=%ums commands=%s%s dtu=0x%08X", scan_duration_ms_,
+  ESP_LOGI(TAG, "Scan started: duration=%" PRIu32 "ms commands=%s%s dtu=0x%08" PRIX32, scan_duration_ms_,
            (scan_commands_ & HM_SCAN_CMD_SEARCH_ID) ? "search-id " : "",
            (scan_commands_ & HM_SCAN_CMD_COLLECT_INFO) ? "collect-info" : "", dtu_serial_);
   transmit_scan_probe_(now);
@@ -916,8 +941,11 @@ void HoymilesDtuComponent::transmit_scan_probe_(uint32_t now) {
     finish_scan_(now);
     return;
   }
+#ifdef ESPHOME_LOG_HAS_DEBUG
+  char request_hex[HEX_PRETTY_BUFFER_SIZE];
   ESP_LOGD(TAG, "Scan probe: %s ch=%u data=%s", scan_probe_collect_info_ ? "collect-info" : "search-id",
-           HM_RF_CHANNELS[scan_probe_channel_index_], format_hex_pretty(request_, request_len_).c_str());
+           HM_RF_CHANNELS[scan_probe_channel_index_], hex_pretty(request_hex, request_, request_len_));
+#endif
   if (tx_payload_(request_, request_len_)) {
     request_state_ = RequestState::WAIT_TX_IRQ;
   } else {
@@ -965,8 +993,11 @@ void HoymilesDtuComponent::poll_scan_rx_(uint32_t now) {
     }
     // Log every raw reply during a scan (even ones that do not parse) so a bench test can tell "the
     // inverter answered but we misparsed" from "nothing came back at all".
+#ifdef ESPHOME_LOG_HAS_DEBUG
+    char packet_hex[HEX_PRETTY_BUFFER_SIZE];
     ESP_LOGD(TAG, "Scan RX ch=%u len=%u data=%s", HM_RF_CHANNELS[scan_rx_channel_index_], len,
-             format_hex_pretty(packet, len).c_str());
+             hex_pretty(packet_hex, packet, len));
+#endif
     handle_scan_packet_(packet, len, now);
   }
   clear_status_(NRF_STATUS_RX_DR);
@@ -1014,11 +1045,11 @@ void HoymilesDtuComponent::report_discovered_(const HmDiscoveredInverter &invert
   const uint8_t channel = HM_RF_CHANNELS[scan_probe_channel_index_];
   char buffer[96];
   if (via_search_id) {
-    snprintf(buffer, sizeof(buffer), "serial ...%08X | PID 0x%04X | via search-id | ch %u | #%u",
+    snprintf(buffer, sizeof(buffer), "serial ...%08" PRIX32 " | PID 0x%04X | via search-id | ch %u | #%u",
              inverter.serial_suffix, inverter.pid, channel, scan_found_count_);
   } else {
-    snprintf(buffer, sizeof(buffer), "serial ...%08X | PID - | via collect-info | ch %u | #%u", inverter.serial_suffix,
-             channel, scan_found_count_);
+    snprintf(buffer, sizeof(buffer), "serial ...%08" PRIX32 " | PID - | via collect-info | ch %u | #%u",
+             inverter.serial_suffix, channel, scan_found_count_);
   }
   ESP_LOGI(TAG, "Scan found: %s", buffer);
   if (scan_result_text_sensor_ != nullptr) {
@@ -1049,7 +1080,7 @@ void HoymilesDtuComponent::advance_scan_probe_(uint32_t now) {
 
 void HoymilesDtuComponent::finish_scan_(uint32_t now) {
   stop_listening_();
-  ESP_LOGI(TAG, "Scan complete: %u inverter(s) found in %ums", scan_found_count_, now - scan_started_ms_);
+  ESP_LOGI(TAG, "Scan complete: %u inverter(s) found in %" PRIu32 "ms", scan_found_count_, now - scan_started_ms_);
   if (scan_found_count_sensor_ != nullptr) {
     scan_found_count_sensor_->publish_state(static_cast<float>(scan_found_count_));
   }
